@@ -42,7 +42,8 @@ import { track } from '@/lib/analytics'
 import { formatPublishedDate, pluralise } from '@/lib/format'
 import { formatDateIn } from '@/lib/tz'
 import { readHeld } from '@/lib/research/ingest'
-import { factLabel } from '@/lib/research/review'
+import { factLabel, profileLinkForReview } from '@/lib/research/review'
+import { isProfileLinkOnly } from '@/lib/research/profile-links'
 
 export async function generateMetadata({
   params,
@@ -168,7 +169,7 @@ export default async function PersonPage({ params }: { params: Promise<{ id: str
     supabase
       .from('source_person_links')
       .select(
-        'identity_match_status, reviewed_by_user, match_signals, sources(id, source_title, source_url, publisher, author, source_type, access_status, retrieved_at, published_at)',
+        'identity_match_status, reviewed_by_user, match_signals, sources(id, user_id, source_title, source_url, publisher, author, source_type, access_status, retrieved_at, published_at)',
       )
       .eq('user_id', user.id)
       .eq('person_id', id),
@@ -232,7 +233,9 @@ export default async function PersonPage({ params }: { params: Promise<{ id: str
         await track('profile_photo_suggestion_shown', { provider: pending.provider })
       }
     } else if (
-      (sourceLinks ?? []).some((l) => l.identity_match_status === 'confirmed') &&
+      (sourceLinks ?? []).some(
+        (l) => l.identity_match_status === 'confirmed' && !isProfileLinkOnly(l.match_signals),
+      ) &&
       (await photoSuggestionsAvailable(supabase))
     ) {
       canFindPhoto = true
@@ -247,7 +250,31 @@ export default async function PersonPage({ params }: { params: Promise<{ id: str
   ).length
 
   // --- sources, with what each one is actually holding up --------------------
+  // Links can be checked and saved, but never count toward cited pages.
+  const profileLinks: SourceRowData[] = (sourceLinks ?? []).flatMap((link) => {
+    const card = profileLinkForReview(link, user.id)
+    if (!card) return []
+    return [
+      {
+        id: card.id,
+        title: card.title,
+        url: card.url,
+        publisher: null,
+        author: null,
+        sourceType: 'social_public',
+        retrievedAt: null,
+        publishedAt: null,
+        accessStatus: 'limited_access',
+        identityStatus: link.identity_match_status,
+        factCount: 0,
+        observationCount: 0,
+        reviewedByUser: card.reviewed,
+        profileLinkNote: card.why,
+      },
+    ]
+  })
   const sourceRows = (sourceLinks ?? [])
+    .filter((link) => !isProfileLinkOnly(link.match_signals))
     .flatMap((link) =>
       link.sources
         ? [
@@ -292,7 +319,7 @@ export default async function PersonPage({ params }: { params: Promise<{ id: str
   const factCounts = countBySource(factLinks)
   const observationCounts = countBySource(obsLinks)
 
-  const sources: SourceRowData[] = sourceRows.map(({ status, reviewed, held, src }) => ({
+  const pages: SourceRowData[] = sourceRows.map(({ status, reviewed, held, src }) => ({
     id: src.id,
     title: src.source_title,
     url: src.source_url,
@@ -313,6 +340,9 @@ export default async function PersonPage({ params }: { params: Promise<{ id: str
       excerpt: fact.excerpt,
     })),
   }))
+  // Keep matches awaiting a decision in view, separate from the saved evidence.
+  const waiting = pages.filter((page) => page.heldFacts !== undefined)
+  const sources = pages.filter((page) => page.heldFacts === undefined)
 
   // Excerpts backing each proposal, so the review gate can show its basis.
   const proposedIds = (observations ?? []).filter((o) => o.status === 'proposed').map((o) => o.id)
@@ -548,6 +578,11 @@ export default async function PersonPage({ params }: { params: Promise<{ id: str
       <ResearchPanel
         personId={id}
         personName={name}
+        linkedInSearch={
+          waiting.length || profileLinks.some((link) => link.identityStatus !== 'no_match')
+            ? undefined
+            : [person.full_name, person.organizations?.name].filter(Boolean).join(' ')
+        }
         canDiscover={capability.canDiscover}
         discoveryHint={capability.discoveryHint}
         hasProfileUrl={Boolean(person.profile_url)}
@@ -561,6 +596,31 @@ export default async function PersonPage({ params }: { params: Promise<{ id: str
         }
         storedSourceCount={sources.length}
       />
+
+      {profileLinks.length > 0 ? (
+        <section className="mt-5" aria-label="Profile links">
+          <Eyebrow>Profile links</Eyebrow>
+          <ul className="mt-3 grid gap-2">
+            {profileLinks.map((link) => (
+              <SourceRow key={link.id} source={link} personId={id} personName={name} />
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {waiting.length > 0 ? (
+        <section className="mt-5" aria-label="Pages to check">
+          <Eyebrow>Pages to check</Eyebrow>
+          <p className="text-ink-muted mt-2 text-xs leading-relaxed">
+            Check each page before adding its details to {name}’s record.
+          </p>
+          <ul className="mt-3 grid gap-2">
+            {waiting.map((page) => (
+              <SourceRow key={page.id} source={page} personId={id} personName={name} />
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       {hasFootprint || sources.length > 0 ? (
         <details className="group mt-6">

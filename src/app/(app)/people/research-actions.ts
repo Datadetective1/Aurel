@@ -17,15 +17,15 @@ import {
 } from '@/lib/research/ingest'
 import { extractDocument } from '@/lib/sources/document'
 import { resolveSearchProvider, researchCapability } from '@/lib/research/providers'
+import { MAX_ANALYSED, MAX_CANDIDATES } from '@/lib/research/queries'
+import { discoverPages, pageKey, researchSummary, type KnownPages } from '@/lib/research/discovery'
 import {
-  MAX_ANALYSED,
-  MAX_CANDIDATES,
-  MAX_SEARCH_REQUESTS,
-  hasEnough,
-  planQueries,
-  rankCandidates,
-} from '@/lib/research/queries'
-import { canonicalUrl, detectInputKind } from '@/lib/sources/url'
+  emptyProfileHold,
+  isProfileLinkOnly,
+  linkedInProfileUrl,
+} from '@/lib/research/profile-links'
+import { holdProfileLink } from '@/lib/research/profile-links.server'
+import { canonicalUrl, detectInputKind, parseUrl } from '@/lib/sources/url'
 import { isGenericEmailDomain } from '@/lib/research/matching'
 import { resolveOrganization } from '@/lib/organizations'
 import { track } from '@/lib/analytics'
@@ -234,6 +234,28 @@ export async function addContext(_prev: ResearchState, formData: FormData): Prom
   const archived = await archivedRefusal(supabase, user.id, parsed.data.personId)
   if (archived) return archived
 
+  const ref = kind === 'url' && linkedInProfileUrl(parseUrl(parsed.data.input)?.href ?? '')
+  if (ref) {
+    const outcome = await holdProfileLink(supabase, {
+      workspaceId,
+      userId: user.id,
+      personId: parsed.data.personId,
+      url: ref,
+      supplied: true,
+    })
+    if (outcome === 'failed') return { error: 'This profile link could not be saved.' }
+    if (outcome === 'existing')
+      return {
+        error: 'You already have this profile link. Check your previous decision under Sources.',
+      }
+    revalidatePath('/people/' + parsed.data.personId)
+    return {
+      ok: true,
+      message: 'Open the LinkedIn link to check this person. No profile details were imported.',
+      sourcesHeld: 1,
+      needsReview: true,
+    }
+  }
   try {
     const result =
       kind === 'url'
@@ -328,7 +350,7 @@ const SLOW_RESEARCH_MS = 60_000
 
 export async function researchPerson(
   personId: string,
-  options: {
+  _options: {
     /**
      * Add nothing until the user checks it: every page that may be about them
      * is read and held for review instead of being linked. The app's research
@@ -337,7 +359,6 @@ export async function researchPerson(
     holdForReview?: boolean
   } = {},
 ): Promise<ResearchState> {
-  const hold = options.holdForReview === true
   const capability = await checkCapability('researchPerson', 'person_research')
   if (!capability.allowed) {
     // The analytics event measures how often this happens; this line is what an
@@ -385,260 +406,238 @@ export async function researchPerson(
   await track('person_research_started', { provider: resolveSearchProvider().id })
   const capabilities = researchCapability()
 
-  let considered = 0
-  let accepted = 0
-  let facts = 0
-  let proposals = 0
-  let held = 0
-  let inputTokens = 0
-  let outputTokens = 0
+  let read = 0,
+    attempted = 0,
+    held = 0,
+    links = 0
+  let inputTokens = 0,
+    outputTokens = 0
   let usedProvider: string | undefined
   let usedModel: string | undefined
-  const candidateUrls: string[] = []
-  let searchRequests = 0
-  let searchCostUnits = 0
-  let searchFailure: 'not_configured' | 'rate_limited' | null = null
 
   try {
-    // --- discovery -----------------------------------------------------------
-    // A ladder of increasingly speculative queries rather than one broad
-    // search, stopping as soon as there are enough strong candidates. On most
-    // people the first rung -- name plus employer -- is the only one that runs.
-    if (capabilities.canDiscover) {
-      await updateJob(supabase, jobId, { stage: 'searching_sources' })
-      const provider = resolveSearchProvider()
-
-      // The email domain, when there is one and it is an employer's. Nothing
-      // else narrows a search this hard: a page on the employer's own domain
-      // naming the person is about as close to a primary source as public
-      // research gets. A gmail.com address is not an employer, and searching
-      // gmail.com for them spent one of the three requests on nothing.
-      const emailDomain = person.email?.includes('@')
-        ? (person.email.split('@')[1]?.toLowerCase() ?? null)
+    const provider = resolveSearchProvider()
+    const emailDomain = person.email?.split('@')[1]?.toLowerCase()
+    const subject = {
+      name: person.full_name,
+      organization: person.organizations?.name ?? null,
+      jobTitle: person.job_title,
+      domain: emailDomain && !isGenericEmailDomain(emailDomain) ? emailDomain : null,
+    }
+    const pages = await knownPagesFor(supabase, personId, user.id)
+    await updateJob(supabase, jobId, { stage: 'searching_sources' })
+    const supplied =
+      person.profile_url && !pages.known.has(pageKey(person.profile_url))
+        ? person.profile_url
         : null
-      const subject = {
-        name: person.full_name,
-        organization: person.organizations?.name ?? null,
-        jobTitle: person.job_title,
-        domain: emailDomain && !isGenericEmailDomain(emailDomain) ? emailDomain : null,
-      }
-      const plan = planQueries(subject)
-
-      // Pages already settled for this person are not read again: a re-run
-      // spends its reads on pages it has not seen, which is the only way a
-      // second search can find anything new.
-      const { known, setAside } = await knownPagesFor(supabase, personId)
-
-      const strong: string[] = []
-      let likely = 0
-
-      for (const planned of plan) {
-        if (searchRequests >= MAX_SEARCH_REQUESTS) break
-
-        searchRequests++
-        const search = await provider.search(planned.query)
-
-        if (!search.ok) {
-          // A rejected key or an exhausted quota will not improve on the next
-          // rung, so stop rather than spend the remaining budget discovering
-          // the same failure twice more.
-          if (search.reason === 'not_configured' || search.reason === 'rate_limited') {
-            searchFailure = search.reason
-            break
-          }
-          continue
+    const direct = supplied ? linkedInProfileUrl(supplied) : null
+    const result = capabilities.canDiscover
+      ? await discoverPages(provider, subject, pages, person.profile_url)
+      : {
+          urls: supplied && !direct ? [supplied] : [],
+          profile: direct,
+          requests: 0,
+          hits: 0,
+          cost: 0,
+          failure: null,
         }
-
-        searchCostUnits += search.costUnits
-        considered += search.results.length
-
-        // Ranking runs per rung so `sufficient` counts sources worth reading,
-        // not raw hits. Ten aggregator pages do not settle anything.
-        const ranked = rankCandidates(search.results, subject, {
-          known,
-          setAside,
-          canonical: (url) => canonicalUrl(url) ?? url,
-        })
-        const fresh = ranked.filter((candidate) => !strong.includes(candidate.url))
-        strong.push(...fresh.map((candidate) => candidate.url))
-        // Only results that look like them count toward stopping the ladder.
-        const freshLikely = fresh.filter((candidate) => candidate.likelyThem).length
-        likely += freshLikely
-
-        if (hasEnough(planned, freshLikely, likely, MAX_CANDIDATES)) break
-      }
-
-      candidateUrls.push(...strong.slice(0, MAX_CANDIDATES))
-    }
-
-    // The user-supplied profile URL is always worth reading, and is the only
-    // source available when discovery is not configured.
-    if (person.profile_url) {
-      candidateUrls.unshift(person.profile_url)
-      considered = Math.max(considered, 1)
-    }
-
-    if (candidateUrls.length === 0) {
-      await updateJob(supabase, jobId, {
-        status: 'no_results',
-        stage: 'complete',
-        completed_at: new Date().toISOString(),
-        sources_considered: 0,
-      })
-      return {
-        ok: false,
-        error: searchFailure
-          ? searchFailure === 'rate_limited'
-            ? 'Professional research has hit its rate limit for the moment. You can still paste a source.'
-            : 'Professional research is temporarily unavailable. You can still paste a source.'
-          : capabilities.canDiscover
-            ? `I couldn't confidently identify ${person.full_name}.`
-            : (capabilities.discoveryHint ?? 'Add a link to research from.'),
-        ...(!searchFailure && capabilities.canDiscover
-          ? { identity: { missing: missingIdentity(person) } }
-          : {}),
-      }
-    }
-
-    // --- ingest --------------------------------------------------------------
-    await updateJob(supabase, jobId, { stage: 'reviewing_material' })
-
-    // Deduplicated on the canonical URL, not the raw string. Discovery returned
-    // both the plain Wikipedia article and `?useskin=vector` for the same
-    // person: two fetches, two identity checks, two model calls, two stored
-    // sources, and a footprint counting one document's evidence twice.
+    const { hits, requests, cost, profile, failure } = result
+    const scope = { workspaceId, userId: user.id, personId }
     const seen = new Set<string>()
-    for (const url of candidateUrls) {
-      const key = canonicalUrl(url) ?? url
-      if (seen.has(key)) continue
-      seen.add(key)
-
-      // Each analysed page is a fetch plus a model call. The cap is what keeps
-      // the cost of one research run bounded and predictable.
-      if (seen.size > MAX_ANALYSED) break
-
-      const result = await ingestUrl(url, {
-        supabase,
-        workspaceId,
-        userId: user.id,
-        personId,
-        // Only the profile URL the user themselves supplied gets that trust --
-        // as a strong identity signal, never as a confirmation. Its page waits
-        // for the user's review on every run, the web's included: typing a
-        // link in is not checking what the page says.
-        userSupplied: url === person.profile_url,
-        holdForReview: hold || url === person.profile_url,
+    let saveFailed = false
+    if (profile) {
+      const outcome = await holdProfileLink(supabase, {
+        ...scope,
+        url: profile,
+        supplied: !!direct,
       })
-
-      if (result.usage) {
-        // One research run reads several pages, so cost accrues across the
-        // whole job rather than per page.
-        inputTokens += result.usage.inputTokens
-        outputTokens += result.usage.outputTokens
-        usedProvider = result.usage.provider
-        usedModel = result.usage.model
+      if (outcome === 'held') links++
+      if (outcome === 'failed') saveFailed = true
+    }
+    await updateJob(supabase, jobId, { stage: 'reviewing_material' })
+    // Avoid spending all of a retry on the same inaccessible URLs. Do not
+    // include pages belonging to another workspace or account.
+    const recent = new Set<string>()
+    if (result.urls.length) {
+      const { data } = await supabase
+        .from('sources')
+        .select('source_url')
+        .eq('workspace_id', workspaceId)
+        .eq('user_id', user.id)
+        .eq('processing_status', 'failed')
+        .gte('retrieved_at', new Date(Date.now() - 30 * 60_000).toISOString())
+        .in(
+          'source_url',
+          result.urls.map((url) => parseUrl(url)?.href ?? url),
+        )
+      for (const row of data ?? []) if (row.source_url) recent.add(pageKey(row.source_url))
+    }
+    let skipped = 0
+    const reads = new Set<string>()
+    for (const url of result.urls) {
+      if (attempted >= MAX_CANDIDATES || read >= MAX_ANALYSED || Date.now() - startedAt > 85_000)
+        break
+      const key = pageKey(url)
+      if (seen.has(key) || pages.known.has(key)) continue
+      seen.add(key)
+      const userSupplied = url === supplied
+      if (!userSupplied && recent.has(key)) {
+        skipped++
+        continue
       }
-
-      if (result.sourceId && result.accessStatus === 'analyzed') {
-        accepted++
-        facts += result.factsCreated
-        proposals += result.observationsProposed
+      attempted++
+      try {
+        // All new results wait for a decision on both clients. A cached
+        // page still has to match this person. No automatic promotion.
+        const page = await ingestUrl(url, {
+          supabase,
+          ...scope,
+          userSupplied,
+          holdForReview: true,
+          researchRun: true,
+        })
+        if (page.usage) {
+          inputTokens += page.usage.inputTokens
+          outputTokens += page.usage.outputTokens
+          usedProvider = page.usage.provider
+          usedModel = page.usage.model
+        }
+        if (
+          !page.sourceId ||
+          (page.accessStatus !== 'identity_uncertain' && page.accessStatus !== 'analyzed')
+        )
+          continue
+        read++
+        if (reads.has(page.sourceId)) continue
+        reads.add(page.sourceId)
+        if (page.held && !page.alreadyHeld) held++
+      } catch (error) {
+        // A single bad page must not discard candidates already delivered.
+        logger.warn('research.page_failed', {
+          error: error instanceof Error ? error.name : 'unknown',
+        })
       }
-      if (result.held) held++
     }
 
+    const found = held + links
+    const billable = held > 0
+    const failed = !found && (saveFailed || (!read && (failure || attempted > 0)))
     await updateJob(supabase, jobId, {
-      status: 'complete',
+      status: found ? 'complete' : failed ? 'failed' : 'no_results',
       stage: 'complete',
       completed_at: new Date().toISOString(),
-      sources_considered: considered,
-      sources_accepted: accepted,
-      facts_created: facts,
-      observations_proposed: proposals,
-      cost_units: searchCostUnits,
+      sources_considered: read,
+      sources_accepted: 0,
+      facts_created: 0,
+      observations_proposed: 0,
+      cost_units: cost,
+      failure_reason: failed
+        ? saveFailed
+          ? 'profile_save_failed'
+          : (failure ?? 'pages_unreadable')
+        : null,
     })
-
     await supabase
       .from('people')
       .update({
         last_researched_at: new Date().toISOString(),
-        research_status: accepted > 0 ? 'complete' : held > 0 ? 'needs_review' : 'no_results',
+        research_status:
+          found || pages.waiting ? 'needs_review' : pages.kept ? 'complete' : 'no_results',
       })
       .eq('id', personId)
       .eq('user_id', user.id)
-
-    await recordUsage({
-      meter: 'person_research',
-      subjectKind: 'person',
-      subjectId: personId,
-      provider: usedProvider,
-      model: usedModel,
-      inputTokens,
-      outputTokens,
-      searchRequests,
-      searchProvider: resolveSearchProvider().id,
-    })
+    // The usage table enforces positive quantities. Failed searches and
+    // link-only suggestions report operating costs in job and analytics rows.
+    if (billable)
+      await recordUsage({
+        meter: 'person_research',
+        subjectKind: 'person',
+        subjectId: personId,
+        provider: usedProvider,
+        model: usedModel,
+        inputTokens,
+        outputTokens,
+        searchRequests: requests,
+        searchProvider: provider.id,
+      })
     await track('person_research_completed', {
-      sourcesConsidered: considered,
-      sourcesAccepted: accepted,
-      factsCreated: facts,
-      observationsProposed: proposals,
+      searchHits: hits,
+      pagesAttempted: attempted,
+      pagesUnreadable: attempted - read,
+      recentFailuresSkipped: skipped,
+      sourcesConsidered: read,
+      sourcesAccepted: 0,
+      factsCreated: 0,
+      observationsProposed: 0,
       sourcesHeld: held,
-      searchRequests,
-      searchCostUnits,
+      profileLinksHeld: links,
+      searchRequests: requests,
+      searchCostUnits: cost,
       inputTokens,
       outputTokens,
-      succeeded: accepted > 0 || held > 0,
+      succeeded: found > 0,
+      billable,
     })
-
     const elapsedMs = Date.now() - startedAt
-    if (elapsedMs > SLOW_RESEARCH_MS) {
-      // Each analysed page is a fetch plus a model call, so a slow run usually
-      // means slow sources rather than a slow model. Both counts are here so
-      // the difference is visible without reproducing it.
+    if (elapsedMs > SLOW_RESEARCH_MS)
       logger.warn('research.slow_run', {
         elapsedMs,
-        searchRequests,
-        sourcesConsidered: considered,
-        sourcesAccepted: accepted,
+        searchRequests: requests,
+        sourcesConsidered: read,
+        sourcesAccepted: 0,
       })
-    }
+    revalidatePath('/people/' + personId)
 
-    revalidatePath(`/people/${personId}`)
-
-    if (held > 0) {
-      const check = held === 1 ? 'it' : 'each one'
+    const summary = researchSummary(hits, attempted, read)
+    const noCharge = 'No research credit used.'
+    if (found) {
+      const linkMessage = links
+        ? 'A possible LinkedIn profile is ready to check. Only the link was saved.'
+        : ''
+      const pageMessage = held
+        ? held +
+          ' page' +
+          (held === 1 ? '' : 's') +
+          ' may be about ' +
+          person.full_name +
+          '. Nothing is in their record until you check ' +
+          (held === 1 ? 'it.' : 'each one.')
+        : ''
       return {
         ok: true,
-        message:
-          accepted > 0
-            ? `Reviewed ${considered} source${considered === 1 ? '' : 's'}, used ${accepted}. ${held} more may be about ${person.full_name}: nothing from ${held === 1 ? 'it' : 'them'} is in their record until you check ${check}.`
-            : `Reviewed ${considered} source${considered === 1 ? '' : 's'}. ${held} may be about ${person.full_name}. Nothing is in their record until you check ${check}.`,
-        sourcesConsidered: considered,
-        sourcesAccepted: accepted,
-        sourcesHeld: held,
-        factsCreated: facts,
-        observationsProposed: proposals,
+        message: [linkMessage, pageMessage, summary, !billable ? noCharge : '']
+          .filter(Boolean)
+          .join(' '),
+        sourcesConsidered: read,
+        sourcesAccepted: 0,
+        sourcesHeld: found,
+        factsCreated: 0,
+        observationsProposed: 0,
         needsReview: true,
       }
     }
-
-    if (accepted === 0) {
-      return {
-        ok: false,
-        error: `I couldn't confidently identify ${person.full_name}. I reviewed ${considered} source${considered === 1 ? '' : 's'} and could not confirm any of them were about this person, so none were used. If they have little online, add what you know about them yourself.`,
-        sourcesConsidered: considered,
-        identity: { missing: missingIdentity(person) },
-      }
-    }
-
+    const why = saveFailed
+      ? 'A profile link could not be saved.'
+      : attempted && !read
+        ? 'None of the selected pages could be read. We could not check the person’s identity.'
+        : read
+          ? 'None of the pages we read provided a new match.'
+          : failure === 'rate_limited'
+            ? 'The search service is temporarily busy.'
+            : failure
+              ? 'The search service is temporarily unavailable.'
+              : skipped
+                ? 'We skipped recently inaccessible pages. Try again later or add a different link.'
+                : pages.waiting
+                  ? 'No new results. You still have suggestions to review.'
+                  : !capabilities.canDiscover
+                    ? (capabilities.discoveryHint ?? 'Add a public profile link.')
+                    : 'No new pages were available to check.'
     return {
-      ok: true,
-      message: `Reviewed ${considered} source${considered === 1 ? '' : 's'}, used ${accepted}.`,
-      sourcesConsidered: considered,
-      sourcesAccepted: accepted,
-      factsCreated: facts,
-      observationsProposed: proposals,
+      ok: false,
+      error: [why, summary, noCharge].join(' '),
+      sourcesConsidered: read,
+      ...(!failed && !pages.waiting ? { identity: { missing: missingIdentity(person) } } : {}),
     }
   } catch (error) {
     logger.error('research.person_failed', {
@@ -675,17 +674,27 @@ async function updateJob(
 async function knownPagesFor(
   supabase: Awaited<ReturnType<typeof createClient>>,
   personId: string,
-): Promise<{ known: Set<string>; setAside: Set<string> }> {
+  userId: string,
+): Promise<KnownPages> {
+  let hasProfile = false,
+    waiting = false,
+    kept = false
   const known = new Set<string>()
   const setAside = new Set<string>()
   const { data } = await supabase
     .from('source_person_links')
     .select('identity_match_status, reviewed_by_user, match_signals, sources(source_url)')
+    .eq('user_id', userId)
     .eq('person_id', personId)
   for (const link of data ?? []) {
     const url = link.sources?.source_url
     if (!url) continue
-    const key = canonicalUrl(url) ?? url
+    const key = pageKey(url)
+    if (isProfileLinkOnly(link.match_signals) && link.identity_match_status !== 'no_match')
+      hasProfile = true
+    if (readHeld(link.match_signals)) waiting = true
+    if (link.identity_match_status === 'confirmed' || link.identity_match_status === 'probable')
+      kept = true
     const decided =
       link.reviewed_by_user ||
       link.identity_match_status === 'confirmed' ||
@@ -694,7 +703,7 @@ async function knownPagesFor(
     if (decided) known.add(key)
     else if (link.identity_match_status === 'no_match') setAside.add(key)
   }
-  return { known, setAside }
+  return { known, setAside, hasProfile, waiting, kept }
 }
 
 /**
@@ -770,7 +779,8 @@ export async function confirmSourceMatch(sourceId: string, personId: string) {
     .eq('person_id', personId)
     .eq('user_id', user.id)
     .maybeSingle()
-  const held = readHeld(link?.match_signals)
+  const reference = isProfileLinkOnly(link?.match_signals)
+  const held = reference ? null : readHeld(link?.match_signals)
 
   await supabase
     .from('source_person_links')
@@ -784,11 +794,12 @@ export async function confirmSourceMatch(sourceId: string, personId: string) {
     .eq('person_id', personId)
     .eq('user_id', user.id)
 
-  await supabase
-    .from('sources')
-    .update({ access_status: 'analyzed' })
-    .eq('id', sourceId)
-    .eq('user_id', user.id)
+  if (link && !reference)
+    await supabase
+      .from('sources')
+      .update({ access_status: 'analyzed' })
+      .eq('id', sourceId)
+      .eq('user_id', user.id)
 
   const added =
     held && link
@@ -847,6 +858,24 @@ export async function reconsiderSourceMatch(
       .eq('person_id', personId)
       .eq('user_id', user.id)
 
+  if (isProfileLinkOnly(link.match_signals)) {
+    const { error } = await decide({
+      identity_match_status: 'unreviewed',
+      reviewed_by_user: false,
+      match_signals: {
+        ...(withoutHeld(link.match_signals) as Record<string, boolean>),
+        held: emptyProfileHold,
+      },
+    })
+    if (error) return { error: 'This profile could not be restored.' }
+    revalidatePath('/people/' + personId)
+    return {
+      ok: true,
+      message: 'Profile link restored for review. No research credit used.',
+      sourcesHeld: 1,
+      needsReview: true,
+    }
+  }
   await decide({ identity_match_status: 'unreviewed', reviewed_by_user: false, match_signals: {} })
 
   let result: Awaited<ReturnType<typeof reholdForReview>> | null = null

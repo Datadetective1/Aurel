@@ -3,6 +3,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { logger } from '@/lib/logger'
 import { brand } from '@/lib/brand'
+import { extractDocument } from './document'
 import { parseUrl } from './url'
 
 // Re-exported so existing server callers keep a single import site.
@@ -274,6 +275,53 @@ export async function safeFetch(
     // Reject early when the server is honest about an oversized body.
     const declared = Number(response.headers.get('content-length') ?? '0')
     if (declared > MAX_BYTES) return { ok: false, reason: 'too_large' }
+
+    // PDF readers can recover text from incomplete files. Only pass complete
+    // documents to extraction, and never treat binary markup as evidence.
+    if (baseType === 'application/pdf') {
+      const data = await readCappedBytes(response, MAX_BYTES)
+      if (data === 'too_large') return { ok: false, reason: 'too_large' }
+      if (!data) return { ok: false, reason: 'network_error' }
+      const bytes = data.byteLength
+      if (
+        response.status === 206 ||
+        (!response.headers.has('content-encoding') && declared > 0 && bytes !== declared) ||
+        new TextDecoder().decode(data.subarray(0, 5)) !== '%PDF-' ||
+        !/%%EOF\s*$/.test(new TextDecoder().decode(data.subarray(-1024)))
+      ) {
+        return {
+          ok: false,
+          reason: 'unsupported_content_type',
+          detail: 'incomplete or invalid PDF',
+        }
+      }
+      const document = await extractDocument(
+        {
+          name: 'source.pdf',
+          type: baseType,
+          size: bytes,
+          arrayBuffer: async () => data.slice().buffer,
+        },
+        { enforcePdfPageLimit: true },
+      )
+      if (!document.ok) {
+        return {
+          ok: false,
+          reason: document.reason === 'too_large' ? 'too_large' : 'unsupported_content_type',
+          detail: document.reason,
+        }
+      }
+      if (document.truncated) return { ok: false, reason: 'too_large' }
+      return {
+        ok: true,
+        finalUrl: current.toString(),
+        status: response.status,
+        contentType: baseType,
+        body: document.text,
+        bytes,
+        truncated: false,
+      }
+    }
 
     const read = await readCapped(response, MAX_BYTES)
     if (!read) return { ok: false, reason: 'network_error' }

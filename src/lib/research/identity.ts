@@ -68,6 +68,7 @@ const WEIGHTS = {
   userSuppliedUrl: 0.55,
   exactNameInTitle: 0.18,
   exactNameInText: 0.1,
+  shortenedName: 0.08,
   organizationMatch: 0.28,
   /** Only the distinctive word of the employer's name, e.g. "Meridian". */
   organizationPartialMatch: 0.14,
@@ -101,12 +102,15 @@ export function assessIdentity(
   // substring check linked "Jordan Averyson" as Jordan Avery and missed
   // "Jordan P. Avery" entirely; see matching.ts.
   const inTitle = matchName(subject.fullName, evidence.title)
-  const inText = inTitle ?? matchName(subject.fullName, haystack)
-  if (inTitle) {
+  const inText = matchName(subject.fullName, haystack)
+  if (inTitle && inTitle !== 'shortened') {
     signals.exactNameInTitle = true
     score += WEIGHTS.exactNameInTitle
   }
-  if (inText) {
+  if (inText === 'shortened') {
+    signals.shortenedName = true
+    score += WEIGHTS.shortenedName
+  } else if (inText) {
     signals.exactNameInText = true
     score += WEIGHTS.exactNameInText
   }
@@ -146,13 +150,16 @@ export function assessIdentity(
     }
   }
 
-  const confidence = Math.min(1, Math.round(score * 1000) / 1000)
+  // An omitted middle name always needs the user's decision, even when
+  // several signals are available from the same employer directory.
+  const ceiling = signals.shortenedName ? PROBABLE_THRESHOLD - 0.01 : 1
+  const confidence = Math.min(ceiling, Math.round(score * 1000) / 1000)
 
   // A source that names the person but contradicts their employer is a likely
   // different individual with the same name — the exact failure to avoid.
   const contradictsOrganization =
     Boolean(org) &&
-    signals.exactNameInText === true &&
+    Boolean(inText) &&
     !signals.organizationMatch &&
     !signals.organizationPartialMatch &&
     !signals.organizationDomainMatch &&
@@ -167,7 +174,22 @@ export function assessIdentity(
     }
   }
 
-  if (!signals.exactNameInTitle && !signals.exactNameInText && !options.userSuppliedUrl) {
+  if (
+    signals.shortenedName &&
+    !signals.organizationMatch &&
+    !signals.organizationDomainMatch &&
+    !signals.emailDomainMatch &&
+    !options.userSuppliedUrl
+  ) {
+    return {
+      status: 'no_match',
+      confidence,
+      signals,
+      explanation: 'The page omits the middle name and lacks independent employer evidence.',
+    }
+  }
+
+  if (!inText && !options.userSuppliedUrl) {
     return {
       status: 'no_match',
       confidence,
@@ -206,6 +228,7 @@ export function assessIdentity(
 export function explainMatch(subject: IdentitySubject, signals: Record<string, boolean>): string {
   const reasons: string[] = []
   if (signals.userSuppliedUrl) reasons.push('you provided this link')
+  if (signals.shortenedName) reasons.push('the first and last names match')
   if (signals.exactNameInTitle) reasons.push('their name is in the page title')
   else if (signals.exactNameInText) {
     reasons.push(

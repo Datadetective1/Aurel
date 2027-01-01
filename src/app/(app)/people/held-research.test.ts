@@ -161,6 +161,17 @@ describe('"This is them" on a held page', () => {
     expect(update.match_signals).toEqual({ exactNameInTitle: true })
   })
 
+  it('a confirmed profile reference can never be promoted to a read page or facts', async () => {
+    linkWith({ profileLinkOnly: true, held: HELD })
+    const state = await confirmSourceMatch('s-1', PERSON)
+    expect(state.factsCreated).toBe(0)
+    expect(wrote('sources', 'update')).toHaveLength(0)
+    expect(wrote('professional_facts', 'insert')).toHaveLength(0)
+    expect(wrote('source_person_links', 'update')[0]).toMatchObject({
+      match_signals: { profileLinkOnly: true },
+    })
+  })
+
   it('a page with nothing held adds nothing, as before', async () => {
     linkWith({ exactNameInTitle: true })
     const result = await confirmSourceMatch('s-1', PERSON)
@@ -237,6 +248,69 @@ describe('a research run that holds', () => {
     )
   })
 
+  it('does not meter an unreadable search or claim a page was reviewed', async () => {
+    ingestUrl.mockResolvedValue({ sourceId: 'failed', accessStatus: 'limited_access' })
+    const state = await researchPerson(PERSON)
+    expect(state).toMatchObject({ ok: false, sourcesConsidered: 0 })
+    expect(state.error).toContain('No research credit used')
+    expect(recordUsage).not.toHaveBeenCalled()
+    expect(wrote('research_jobs', 'update')).toContainEqual(
+      expect.objectContaining({ status: 'failed', failure_reason: 'pages_unreadable' }),
+    )
+  })
+
+  it('does not charge for a readable page about a different person', async () => {
+    ingestUrl.mockResolvedValue({
+      sourceId: 'other',
+      accessStatus: 'identity_uncertain',
+      held: false,
+    })
+    const state = await researchPerson(PERSON)
+    expect(state).toMatchObject({ ok: false, sourcesConsidered: 1 })
+    expect(recordUsage).not.toHaveBeenCalled()
+  })
+
+  it('reads past five failed pages while charging once for a new match', async () => {
+    discovery = { canDiscover: true, discoveryHint: null }
+    const results = Array.from({ length: 12 }, (_, rank) => ({
+      url: 'https://company' + rank + '.example/team',
+      rank,
+      title: 'Team',
+      snippet: '',
+    }))
+    search.mockResolvedValue({ ok: true, costUnits: 1, results })
+    ingestUrl.mockImplementation(async () => ({
+      sourceId: 'page' + ingestUrl.mock.calls.length,
+      accessStatus: ingestUrl.mock.calls.length === 6 ? 'identity_uncertain' : 'limited_access',
+      held: ingestUrl.mock.calls.length === 6,
+    }))
+    const state = await researchPerson(PERSON)
+    expect(state).toMatchObject({ ok: true, sourcesHeld: 1, sourcesConsidered: 1 })
+    expect(ingestUrl).toHaveBeenCalledTimes(8)
+    expect(recordUsage).toHaveBeenCalledTimes(1)
+    expect(recordUsage).toHaveBeenCalledWith(expect.objectContaining({ meter: 'person_research' }))
+  })
+
+  it('charges once for a new match from cache and never for a previous hold', async () => {
+    ingestUrl.mockResolvedValue({
+      sourceId: 'page',
+      accessStatus: 'identity_uncertain',
+      reused: true,
+      held: true,
+      alreadyHeld: false,
+    })
+    expect((await researchPerson(PERSON)).sourcesHeld).toBe(1)
+    ingestUrl.mockResolvedValue({
+      sourceId: 'page',
+      accessStatus: 'identity_uncertain',
+      reused: true,
+      held: true,
+      alreadyHeld: true,
+    })
+    expect((await researchPerson(PERSON)).ok).toBe(false)
+    expect(recordUsage).toHaveBeenCalledTimes(1)
+  })
+
   it('the web’s run holds the profile link’s page too: typing a link in is not checking it', async () => {
     ingestUrl.mockResolvedValue({
       sourceId: 's-1',
@@ -254,7 +328,7 @@ describe('a research run that holds', () => {
     expect(result).toMatchObject({ ok: true, sourcesHeld: 1, factsCreated: 0, needsReview: true })
   })
 
-  it('pages the web’s search finds keep per-page review as before; only the typed link is held', async () => {
+  it('both discovered pages and typed links wait for a decision on the web', async () => {
     discovery = { canDiscover: true, discoveryHint: null }
     search.mockResolvedValue({
       ok: true,
@@ -264,7 +338,13 @@ describe('a research run that holds', () => {
     ingestUrl.mockImplementation(async (url: string) =>
       url === 'https://northwind.example/dana'
         ? { sourceId: 's-1', accessStatus: 'identity_uncertain', held: true, factsCreated: 0 }
-        : { sourceId: 's-2', accessStatus: 'analyzed', factsCreated: 1, observationsProposed: 0 },
+        : {
+            sourceId: 's-2',
+            accessStatus: 'identity_uncertain',
+            held: true,
+            factsCreated: 0,
+            observationsProposed: 0,
+          },
     )
     const result = await researchPerson(PERSON)
 
@@ -274,10 +354,10 @@ describe('a research run that holds', () => {
     )
     expect(ingestUrl).toHaveBeenCalledWith(
       'https://northwind.example/team/dana-whitfield',
-      expect.objectContaining({ holdForReview: false, userSupplied: false }),
+      expect.objectContaining({ holdForReview: true, userSupplied: false }),
     )
-    expect(result).toMatchObject({ ok: true, sourcesHeld: 1, sourcesAccepted: 1 })
-    expect(result.message).toMatch(/1 more may be about Dana Whitfield/)
+    expect(result).toMatchObject({ ok: true, sourcesHeld: 2, sourcesAccepted: 0 })
+    expect(result.message).toMatch(/2 pages may be about Dana Whitfield/)
   })
 })
 

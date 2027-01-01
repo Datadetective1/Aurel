@@ -1,5 +1,6 @@
 import type { SearchQuery, SearchResultItem } from './providers'
-import { hostMatchesOrganization, matchName, matchOrganization } from './matching'
+import { canonicalUrl } from '../sources/url'
+import { hostMatchesOrganization, matchName, matchOrganization, shortenedName } from './matching'
 
 /**
  * QUERY STRATEGY
@@ -28,7 +29,7 @@ export interface PersonSubject {
 
 export interface PlannedQuery {
   /** Why this rung exists, for logs and the research job record. */
-  stage: 'anchored' | 'role' | 'authored' | 'speaking' | 'name_only'
+  stage: 'anchored' | 'role' | 'directory' | 'variant' | 'authored' | 'speaking' | 'name_only'
   query: SearchQuery
   /**
    * Candidates from this rung that must be found before discovery may stop.
@@ -68,13 +69,53 @@ export function planQueries(subject: PersonSubject): PlannedQuery[] {
     })
   }
 
-  if (jobTitle) {
+  // Preserve the employer on every shortened-name search. These are
+  // discovery hints only. Identity resolution still receives the full name.
+  const parts = name.trim().split(/\s+/)
+  const reversed =
+    organization && !jobTitle && !domain && parts.length === 2 && !name.includes(',')
+      ? [parts[1], parts[0]].join(', ')
+      : null
+  const variant = organization ? (shortenedName(name) ?? reversed) : null
+  const directory = ['(staff OR team OR directory OR association OR profile)']
+  if (variant) {
+    plan.push({
+      stage: 'variant',
+      query: {
+        name: variant,
+        organization,
+        jobTitle,
+        ...(!domain && !jobTitle ? { qualifiers: directory } : {}),
+        limit: 8,
+      },
+      sufficient: 3,
+    })
+  }
+
+  if (jobTitle && !variant) {
     plan.push({
       stage: 'role',
       query: { name, jobTitle, organization, limit: 8 },
       sufficient: 3,
     })
   }
+
+  if (!organization && !domain) {
+    plan.push({ stage: 'name_only', query: { name, limit: 10 }, sufficient: 1 })
+  }
+
+  // Staff biographies and professional memberships are often available
+  // even for people who have never presented at a conference.
+  plan.push({
+    stage: 'directory',
+    query: {
+      name,
+      organization,
+      qualifiers: directory,
+      limit: 8,
+    },
+    sufficient: 2,
+  })
 
   plan.push({
     stage: 'authored',
@@ -89,13 +130,6 @@ export function planQueries(subject: PersonSubject): PlannedQuery[] {
     query: { name, organization, qualifiers: ['conference talk OR keynote OR podcast'], limit: 8 },
     sufficient: 2,
   })
-
-  // Last resort, and only when there was never an employer to anchor on.
-  // Without one this is a name search, so it is the rung most likely to return
-  // a different person entirely — identity resolution has to carry it.
-  if (!organization && !domain) {
-    plan.push({ stage: 'name_only', query: { name, limit: 10 }, sufficient: 1 })
-  }
 
   return plan
 }
@@ -120,7 +154,7 @@ export function hasEnough(
  * The upper bound on requests for one research run.
  *
  * A ceiling as well as a ladder: a person with an organisation, a domain and a
- * title generates five rungs, and a provider that returns nothing useful would
+ * title generates several rungs, and a provider that returns nothing useful would
  * otherwise walk all of them every time. Kept here rather than in the caller so
  * the cost of a run is legible in one place.
  */
@@ -130,12 +164,8 @@ export const MAX_SEARCH_REQUESTS = 3
 export const MAX_CANDIDATES = 8
 
 /**
- * Pages actually fetched, identity-checked and sent to extraction.
- *
- * Lower than MAX_CANDIDATES on purpose. Each one is a network fetch and a model
- * call, and six good sources say more about someone than twenty weak ones —
- * with the weak ones actively costing accuracy, because a page that is not
- * really about them is what produces a confidently wrong brief.
+ * Readable pages to examine. A failed fetch leaves room to try the next
+ * candidate within MAX_CANDIDATES.
  */
 export const MAX_ANALYSED = 5
 
@@ -164,6 +194,11 @@ const DENY_HOSTS = [
   'peoplefinder',
   'beenverified',
   'linkedin.com',
+  'aeroleads.com',
+  'contactout.com',
+  'theorg.com',
+  'iconconnect.org',
+  'exa.ai',
 ]
 
 const YEAR_MS = 365.25 * 24 * 60 * 60 * 1000
@@ -176,9 +211,8 @@ export interface RankedCandidate {
   score: number
   /**
    * The search result itself suggests this is them: their name in its title,
-   * snippet or address, or it is on their employer's site. Only these count
-   * toward stopping the query ladder; a list of pages that never name them has
-   * not settled anything.
+   * snippet or address. An employer page alone cannot stop the search.
+   * A shortened name needs supporting employer evidence.
    */
   likelyThem: boolean
 }
@@ -211,22 +245,37 @@ export function rankCandidates(
   subject: PersonSubject,
   context: RankContext = {},
 ): RankedCandidate[] {
-  const canonical = context.canonical ?? ((url: string) => url)
+  const canonical = context.canonical ?? ((url: string) => canonicalUrl(url) ?? url)
   const now = context.now ?? new Date()
   const domain = subject.domain?.toLowerCase().replace(/^www\./, '') ?? null
 
-  const scored: (RankedCandidate & { order: number })[] = []
+  const scored: (RankedCandidate & {
+    order: number
+    key: string
+    host: string
+    priority: number
+  })[] = []
   results.forEach((result, order) => {
     let host = ''
     let path = ''
     try {
       const parsed = new URL(result.url)
-      host = parsed.hostname.toLowerCase().replace(/^www\./, '')
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password)
+        return
+      host = parsed.hostname
+        .toLowerCase()
+        .replace(/^www\./, '')
+        .replace(/\.$/, '')
       path = decodeURIComponent(parsed.pathname).toLowerCase()
     } catch {
       return
     }
-    if (DENY_HOSTS.some((d) => host.includes(d))) return
+    if (
+      DENY_HOSTS.some((d) =>
+        d.includes('.') ? host === d || host.endsWith('.' + d) : host.split('.').includes(d),
+      )
+    )
+      return
     const key = canonical(result.url)
     if (context.known?.has(key)) return
 
@@ -248,6 +297,11 @@ export function rankCandidates(
     const nameInTitle = matchName(subject.name, result.title)
     const nameInSnippet = matchName(subject.name, result.snippet)
     const nameInSlug = matchName(subject.name, slug)
+    const named = nameInTitle || nameInSlug || nameInSnippet
+    const onlyShortened =
+      Boolean(named) &&
+      [nameInTitle, nameInSlug, nameInSnippet].every((hit) => !hit || hit === 'shortened')
+    if (onlyShortened) score -= 2
     if (nameInTitle) score += 6
     else if (nameInSlug) score += 4
     if (nameInSnippet) score += 2
@@ -262,6 +316,15 @@ export function rankCandidates(
       (domain !== null && (host === domain || host.endsWith(`.${domain}`))) ||
       hostMatchesOrganization(host, subject.organization)
     if (ownSite) score += 4
+    const corroborated = ownSite || orgOnPage === 'full'
+    // Employer directories can be valuable even when the provider does not
+    // include a snippet. They do not count as a positive identity signal.
+    const setAside = context.setAside?.has(key) === true
+    const likelyThem = Boolean(named) && (!onlyShortened || corroborated) && !setAside
+    let priority = 0
+    if (likelyThem && corroborated) priority = 2
+    else if (likelyThem || ownSite) priority = 1
+    if (setAside) priority = -1
 
     // A year in the address dates the page. Recent beats old for "what they
     // are working on now"; an old page is still read when nothing newer is.
@@ -277,27 +340,28 @@ export function rankCandidates(
     // The provider's own order is a tie-breaker, not a verdict.
     score += Math.max(0, 2 - result.rank * 0.25)
 
-    if (context.setAside?.has(key)) score -= 6
-
-    scored.push({
-      url: result.url,
-      score,
-      likelyThem: Boolean(nameInTitle || nameInSnippet || nameInSlug || ownSite),
-      order,
-    })
+    scored.push({ url: result.url, score, likelyThem, order, key, host, priority })
   })
 
-  scored.sort((a, b) => b.score - a.score || a.order - b.order)
-
-  // Spread reads across sites: a third page from one site goes to the back.
+  // Sort the whole pool before deduplication. If a second query returned a
+  // stronger description of the same page, keep its ranking and use one slot.
+  scored.sort((a, b) => b.priority - a.priority || b.score - a.score || a.order - b.order)
+  const seen = new Set<string>()
   const perHost = new Map<string, number>()
+  // Spread the strongest links across hosts first. Extra employer-backed
+  // biographies should still precede unrelated pages on new domains.
+  const supported: RankedCandidate[] = []
+  const supportedOverflow: RankedCandidate[] = []
   const first: RankedCandidate[] = []
   const overflow: RankedCandidate[] = []
-  for (const { order: _order, ...candidate } of scored) {
-    const host = new URL(candidate.url).hostname.replace(/^www\./, '')
+  for (const { key, host, url, score, likelyThem, priority } of scored) {
+    if (seen.has(key)) continue
+    seen.add(key)
     const count = perHost.get(host) ?? 0
     perHost.set(host, count + 1)
-    ;(count < MAX_PER_HOST ? first : overflow).push(candidate)
+    const groups = priority === 2 ? [supported, supportedOverflow] : [first, overflow]
+    const group = groups[count < MAX_PER_HOST ? 0 : 1]!
+    group.push({ url, score, likelyThem })
   }
-  return [...first, ...overflow]
+  return [...supported, ...supportedOverflow, ...first, ...overflow]
 }

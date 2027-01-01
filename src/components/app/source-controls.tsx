@@ -60,6 +60,8 @@ export interface SourceRowData {
   observationCount: number
   /** The user decided this one themselves. */
   reviewedByUser?: boolean
+  /** A link the user can inspect directly, without importing profile content. */
+  profileLinkNote?: string
   /** A page held for review: what it would add if it is them, each with its evidence. */
   heldFacts?: {
     label: string
@@ -176,25 +178,33 @@ export function SourceRow({
             <p className="text-ink truncate text-sm">{source.title ?? 'Untitled source'}</p>
           )}
 
-          <p className="text-ink-muted mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.6875rem]">
-            {source.publisher ? <span>{source.publisher}</span> : null}
-            {source.author ? <span>· {source.author}</span> : null}
-            {source.publishedAt ? (
-              <span>· published {formatPublishedDate(source.publishedAt)}</span>
-            ) : null}
-            {source.retrievedAt ? (
-              <span>· read {formatPublishedDate(source.retrievedAt)}</span>
-            ) : null}
-          </p>
+          {source.profileLinkNote ? (
+            <p className="text-ink-secondary mt-1 text-xs leading-relaxed">
+              {source.profileLinkNote}
+            </p>
+          ) : (
+            <>
+              <p className="text-ink-muted mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.6875rem]">
+                {source.publisher ? <span>{source.publisher}</span> : null}
+                {source.author ? <span>· {source.author}</span> : null}
+                {source.publishedAt ? (
+                  <span>· published {formatPublishedDate(source.publishedAt)}</span>
+                ) : null}
+                {source.retrievedAt ? (
+                  <span>· read {formatPublishedDate(source.retrievedAt)}</span>
+                ) : null}
+              </p>
 
-          <p className="text-ink-faint mt-1 text-[0.6875rem]">
-            {source.factCount > 0
-              ? `${source.factCount} ${source.factCount === 1 ? 'fact rests' : 'facts rest'} on this`
-              : 'No facts rest on this'}
-            {source.observationCount > 0
-              ? ` · ${source.observationCount} observation${source.observationCount === 1 ? '' : 's'}`
-              : ''}
-          </p>
+              <p className="text-ink-faint mt-1 text-[0.6875rem]">
+                {source.factCount > 0
+                  ? `${source.factCount} ${source.factCount === 1 ? 'fact rests' : 'facts rest'} on this`
+                  : 'No facts rest on this'}
+                {source.observationCount > 0
+                  ? ` · ${source.observationCount} observation${source.observationCount === 1 ? '' : 's'}`
+                  : ''}
+              </p>
+            </>
+          )}
 
           {/* A held page shows what it would add before anyone says it is
               them, each with its evidence -- the review is of the facts, not
@@ -222,7 +232,9 @@ export function SourceRow({
         </div>
 
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <Badge tone="outline">{source.sourceType.replace(/_/g, ' ')}</Badge>
+          <Badge tone="outline">
+            {source.profileLinkNote ? 'Link only' : source.sourceType.replace(/_/g, ' ')}
+          </Badge>
           {identity ? <Badge tone={identity.tone}>{identity.label}</Badge> : null}
         </div>
       </div>
@@ -288,7 +300,7 @@ export function SourceRow({
                 Cancel
               </Button>
               <span className="text-ink-muted basis-full text-[0.6875rem] leading-relaxed">
-                {brand.name} keeps the page on file so it will not use it for {personName} again.
+                {brand.name} keeps the link on file so it will not use it for {personName} again.
                 {withdrawn ? ` ${withdrawn} will be withdrawn.` : ''}
               </span>
             </>
@@ -322,7 +334,7 @@ export function SourceRow({
             ) : (
               <RotateCcw className="size-3.5" aria-hidden="true" />
             )}
-            Reconsider this page
+            {source.profileLinkNote ? 'Reconsider this link' : 'Reconsider this page'}
           </Button>
         ) : null}
 
@@ -378,13 +390,13 @@ export function SourceRow({
         </p>
       ) : null}
 
-      {source.identityStatus === 'no_match' ? (
+      {source.identityStatus === 'no_match' && !source.profileLinkNote ? (
         <p className="text-ink-muted mt-2 text-[0.6875rem] leading-relaxed">
-          You marked this as someone else. {brand.name} keeps it on file so it will not use it for{' '}
-          {personName} again unless you reconsider it, and anything it alone supported has been
+          You marked this as someone else. {brand.name} keeps the page on file so it will not use it
+          for {personName} again unless you reconsider it, and anything it alone supported has been
           withdrawn.
           {source.reviewedByUser
-            ? ' Reconsidering reads it once more and holds it for your review; that uses one source read from your plan.'
+            ? ' Reconsidering uses one source read from your plan to check it again.'
             : ''}
         </p>
       ) : null}

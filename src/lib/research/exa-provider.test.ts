@@ -184,3 +184,25 @@ describe('exa provider', () => {
     expect(result.results).toHaveLength(1)
   })
 })
+
+it('performs a separate profile index query without page text, conflicting filters or profile requests', async () => {
+  const request = vi.fn(async () => new Response(JSON.stringify({ results: [] })))
+  const provider = await withExa(request as typeof fetch)
+  await provider.search({
+    name: 'Taylor Jean Bell',
+    organization: 'Northwind',
+    profileLinksOnly: true,
+    limit: 5,
+  })
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(request).toHaveBeenCalledWith(
+    'https://api.exa.ai/search',
+    expect.objectContaining({ method: 'POST' }),
+  )
+  const [, init] = request.mock.calls[0] as unknown as [string, RequestInit]
+  const body = JSON.parse(String(init.body))
+  expect(body.includeDomains).toEqual(['linkedin.com/in/'])
+  expect(body.excludeDomains).toBeUndefined()
+  expect(body.contents).toBeUndefined()
+  expect(body.query).toContain('Northwind')
+})

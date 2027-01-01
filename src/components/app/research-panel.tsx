@@ -43,7 +43,7 @@ const STAGES = [
   'Searching professional sources…',
   'Reading public material…',
   'Cross-checking findings…',
-  'Building the professional footprint…',
+  'Preparing pages for review…',
 ] as const
 
 const STAGE_INTERVAL_MS = 2200
@@ -51,6 +51,7 @@ const STAGE_INTERVAL_MS = 2200
 export function ResearchPanel({
   personId,
   personName,
+  linkedInSearch,
   canDiscover,
   discoveryHint,
   hasProfileUrl,
@@ -61,6 +62,7 @@ export function ResearchPanel({
 }: {
   personId: string
   personName: string
+  linkedInSearch?: string
   canDiscover: boolean
   discoveryHint: string | null
   hasProfileUrl: boolean
@@ -140,11 +142,11 @@ export function ResearchPanel({
             {sourceCount > 0
               ? `Built from ${sourceCount} source${sourceCount === 1 ? '' : 's'}${
                   storedSourceCount && storedSourceCount > sourceCount
-                    ? ` of ${storedSourceCount} reviewed`
+                    ? ` of ${storedSourceCount} saved`
                     : ''
-                }. Every claim links back to where it came from.`
+                }. You review new matches before adding them.`
               : canDiscover || hasProfileUrl
-                ? `Public professional sources about ${personName}, checked and cited.`
+                ? `Find public professional pages about ${personName} and review them before adding anything. LinkedIn profiles are saved as links only.`
                 : (discoveryHint ??
                   `Add a link and ${brand.name} reads it for professional context.`)}
           </p>
@@ -179,6 +181,13 @@ export function ResearchPanel({
         ) : null}
       </div>
 
+      {!running && !blocked ? (
+        <p className="text-ink-muted mt-3 text-xs">
+          Only searches that find a new readable match count toward your monthly plan. LinkedIn
+          links alone are free.
+        </p>
+      ) : null}
+
       {running ? (
         <div className="mt-5" role="status" aria-live="polite">
           <div className="text-ink flex items-center gap-2.5 text-sm">
@@ -202,7 +211,9 @@ export function ResearchPanel({
         <div className="mt-5">
           {result.ok ? (
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="positive">{result.message}</Badge>
+              <p role="status" className="text-ink-secondary text-sm leading-relaxed">
+                {result.message}
+              </p>
               {result.factsCreated ? (
                 <Badge tone="neutral">
                   {result.factsCreated} fact{result.factsCreated === 1 ? '' : 's'}
@@ -250,6 +261,24 @@ export function ResearchPanel({
               </span>
             </p>
           )}
+        </div>
+      ) : null}
+
+      {!running && linkedInSearch && (result?.identity || (lastResearchedAt && !sourceCount)) ? (
+        <div className="mt-3">
+          <a
+            href={`https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(linkedInSearch)}`}
+            target="_blank"
+            rel="noopener noreferrer nofollow"
+            className="text-accent inline-flex min-h-11 items-center gap-1.5 text-sm underline underline-offset-2"
+          >
+            Search LinkedIn for this person
+            <ExternalLink className="size-3.5" aria-hidden="true" />
+          </a>
+          <p className="text-ink-muted text-xs">
+            Opens LinkedIn with the saved name and any company on file. You can add the matching
+            profile URL when you edit this person.
+          </p>
         </div>
       ) : null}
 
@@ -325,7 +354,9 @@ export function IdentityRecovery({
         {message}
       </p>
       <p className="text-ink-secondary mt-1.5 text-xs leading-relaxed">
-        {asked.length > 1 ? 'Add one of these and try again:' : 'Add this and try again:'}
+        {asked.length > 1
+          ? 'Add a detail to narrow your next search.'
+          : 'Add this detail to narrow your next search.'}
       </p>
 
       <div className="mt-3 grid gap-3">
