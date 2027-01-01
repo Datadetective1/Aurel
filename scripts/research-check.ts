@@ -29,6 +29,8 @@ async function run() {
     .in('id', ids)
   if (
     jobs?.length !== 2 ||
+    !jobs[0] ||
+    !jobs[1] ||
     jobs[0].user_id !== jobs[1].user_id ||
     jobs[0].person_id === jobs[1].person_id
   )
@@ -74,8 +76,25 @@ async function run() {
       .parse(previous)
       .map((row) => linkedInProfileUrl(row.sources?.source_url ?? ''))
       .filter(Boolean)
+    let profiles = 0,
+      expectedReturned = false,
+      profileStatus = 'skipped'
     const found = await discoverPages(
-      provider,
+      {
+        ...provider,
+        async search(query) {
+          const res = await provider.search(query)
+          if (query.profileLinksOnly) {
+            profileStatus = res.ok ? 'ok' : res.reason
+            if (res.ok) {
+              const urls = res.results.map((r) => linkedInProfileUrl(r.url)).filter(Boolean)
+              profiles = urls.length
+              expectedReturned = urls.some((url) => knownLinks.includes(url))
+            }
+          }
+          return res
+        },
+      },
       { name, organization },
       { known: new Set(), setAside: new Set(), waiting: false, kept: false, hasProfile: false },
       null,
@@ -87,6 +106,9 @@ async function run() {
         requests: found.requests,
         hits: found.hits,
         eligible: found.urls.length,
+        profiles,
+        expectedReturned,
+        profileStatus,
         profile: !!found.profile,
         agrees: !!found.profile && knownLinks.includes(found.profile),
         error: found.failure,

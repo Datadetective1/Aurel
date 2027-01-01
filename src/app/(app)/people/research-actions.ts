@@ -25,7 +25,7 @@ import {
   linkedInProfileUrl,
 } from '@/lib/research/profile-links'
 import { holdProfileLink } from '@/lib/research/profile-links.server'
-import { canonicalUrl, detectInputKind, parseUrl } from '@/lib/sources/url'
+import { detectInputKind, parseUrl } from '@/lib/sources/url'
 import { isGenericEmailDomain } from '@/lib/research/matching'
 import { resolveOrganization } from '@/lib/organizations'
 import { track } from '@/lib/analytics'
@@ -1065,10 +1065,10 @@ export async function refineIdentityAndResearch(
       .eq('identity_match_status', 'no_match')
       .eq('reviewed_by_user', true)
 
-    const target = canonicalUrl(profileUrl) ?? profileUrl
+    const target = pageKey(profileUrl)
     const wasRejected = (rejected ?? []).some((row) => {
       const url = row.sources?.source_url
-      return url ? (canonicalUrl(url) ?? url) === target : false
+      return url ? pageKey(url) === target : false
     })
     if (wasRejected) {
       return {
