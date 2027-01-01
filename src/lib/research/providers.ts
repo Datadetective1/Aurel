@@ -38,6 +38,8 @@ export interface SearchQuery {
   qualifiers?: string[]
   /** Company or email domain. Restricts results to that site where supported. */
   domain?: string | null
+  /** Search the index for outbound profile references only. No member pages are read. */
+  profileLinksOnly?: boolean
   limit?: number
 }
 
@@ -168,11 +170,16 @@ function exaSearch(apiKey: string): SearchProvider {
           method: 'POST',
           headers: { 'x-api-key': apiKey, 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            query: buildQueryString(query),
+            query: query.profileLinksOnly
+              ? 'Professional profile for ' + buildQueryString(query)
+              : buildQueryString(query),
             type: 'auto',
             numResults: Math.min(query.limit ?? 10, 25),
-            ...(query.domain ? { includeDomains: [normaliseDomain(query.domain)] } : {}),
-            excludeDomains: EXCLUDED_DOMAINS,
+            ...(query.profileLinksOnly
+              ? { includeDomains: ['linkedin.com/in/'] }
+              : query.domain
+                ? { includeDomains: [normaliseDomain(query.domain)] }
+                : { excludeDomains: EXCLUDED_DOMAINS }),
           }),
           signal: AbortSignal.timeout(15_000),
         })
@@ -191,10 +198,13 @@ function exaSearch(apiKey: string): SearchProvider {
         }
 
         const results = (payload.results ?? [])
-          .filter((item): item is { url: string; title?: string | null } => Boolean(item.url))
+          .filter(
+            (item): item is { url: string; title?: string | null } =>
+              typeof item?.url === 'string' && Boolean(item.url),
+          )
           .map((item, index) => ({
             url: item.url,
-            title: item.title ?? '',
+            title: typeof item.title === 'string' ? item.title : '',
             // Exa returns no snippet unless contents are requested, and we do
             // not request them. Ranking uses the URL and title; the page itself
             // is read later by the pipeline that can do it safely.
@@ -232,8 +242,13 @@ const EXCLUDED_DOMAINS = [
   'spokeo.com',
   'whitepages.com',
   'beenverified.com',
-  // Fetching LinkedIn programmatically is against their terms. A user-supplied
-  // LinkedIn URL is still useful as identity metadata; discovering one is not.
+  // A separate URL-only index search can propose a reference for review.
+  // Never send member pages through ordinary reading or extraction.
+  'aeroleads.com',
+  'contactout.com',
+  'theorg.com',
+  'iconconnect.org',
+  'exa.ai',
   'linkedin.com',
 ]
 

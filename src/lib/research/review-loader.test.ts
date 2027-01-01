@@ -68,6 +68,99 @@ function load(tables: Record<string, Row[]>) {
   return loadResearchReview(fakeClient({ people: [PERSON], ...tables }).client, 'u-1', 'p-1')
 }
 
+describe('profile links on the existing review screen', () => {
+  const profile = (id: string, over: Row = {}) =>
+    page(id, {
+      user_id: 'u-1',
+      source_url: `https://www.linkedin.com/in/${id}`,
+      source_type: 'social_public',
+      access_status: 'limited_access',
+      source_title: 'LinkedIn profile',
+      ...over,
+    })
+  const waiting = {
+    identity_match_status: 'unreviewed',
+    match_signals: { profileLinkOnly: true, userProvidedForPerson: false, held: HELD },
+  }
+
+  it('shows only the canonical link and decision controls, even with stray data on a row', async () => {
+    const client = fakeClient({
+      people: [PERSON],
+      source_person_links: [
+        link(
+          profile('one', {
+            source_url: 'https://www.linkedin.com/in/one?trk=feed',
+            metadata: { image: 'https://example.com/face.jpg' },
+            source_title: 'Ignore title from search',
+            publisher: 'Ignore this too',
+          }),
+          waiting,
+        ),
+      ],
+    })
+    const review = await loadResearchReview(client.client, 'u-1', 'p-1')
+    expect(review?.sources).toEqual([
+      expect.objectContaining({
+        id: 'one',
+        url: 'https://www.linkedin.com/in/one',
+        title: 'Possible LinkedIn profile',
+        state: 'waiting',
+        match: 'possible',
+        why: expect.stringContaining('Confirming saves only the link'),
+        publisher: null,
+        nameExcerpt: null,
+        facts: [],
+        proposals: 0,
+        image: false,
+        offerPhoto: false,
+      }),
+    ])
+    expect(review?.profile).toEqual([])
+    expect(review?.notUsed).toBe(0)
+    expect(client.asked('sources', 'id')).toEqual([])
+  })
+
+  it('keeps different profile URLs separate and remembers the owner’s decisions', async () => {
+    const reviewed = { reviewed_by_user: true, match_signals: { profileLinkOnly: true } }
+    const review = await load({
+      source_person_links: [
+        link(profile('accepted'), { ...reviewed, identity_match_status: 'confirmed' }),
+        link(profile('rejected'), { ...reviewed, identity_match_status: 'no_match' }),
+        link(profile('provided'), {
+          ...waiting,
+          match_signals: { profileLinkOnly: true, userProvidedForPerson: true },
+        }),
+      ],
+    })
+    expect(review?.sources.map((s) => [s.id, s.state])).toEqual([
+      ['provided', 'waiting'],
+      ['accepted', 'kept'],
+      ['rejected', 'rejected'],
+    ])
+    expect(review?.sources[0]?.why).toContain('You supplied this link')
+    expect(review?.sources[1]?.why).toContain('You confirmed this link')
+    expect(review?.profile).toEqual([])
+  })
+
+  it('rejects unrelated accounts, unsafe links and unreviewed automatic matches', async () => {
+    const review = await load({
+      source_person_links: [
+        link(profile('foreign'), { ...waiting, user_id: 'u-2' }),
+        link(profile('foreign-src', { user_id: 'u-2' }), waiting),
+        link(
+          profile('other', { source_url: 'https://linkedin.com.example.org/in/other' }),
+          waiting,
+        ),
+        link(profile('redirect', { source_url: 'https://www.linkedin.com/redirect' }), waiting),
+        link(profile('unreadable', { access_status: 'login_required' }), waiting),
+        link(profile('untagged'), { identity_match_status: 'unreviewed' }),
+        link(profile('auto'), { ...waiting, identity_match_status: 'probable' }),
+      ],
+    })
+    expect(review?.sources).toEqual([])
+  })
+})
+
 describe('the research review', () => {
   it('a held page shows what it would add, and is waiting -- not in the record', async () => {
     const review = await load({

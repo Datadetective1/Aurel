@@ -44,7 +44,26 @@ function nameWords(fullName: string): string[] {
     .filter(Boolean)
 }
 
-export type NameMatch = 'exact' | 'variant' | null
+export type NameMatch = 'exact' | 'variant' | 'shortened' | null
+
+/**
+ * A discovery hint, never a replacement for the saved name. Avoid reducing
+ * common compound surnames, suffixes, titles and surname-first records.
+ */
+export function shortenedName(fullName: string): string | null {
+  const parts = fullName.trim().split(/\s+/)
+  if (parts.length < 3 || parts.length > 4 || fullName.includes(',')) return null
+  const words = nameWords(fullName)
+  if (words.length !== parts.length || words[0]!.length < 2 || words.at(-1)!.length < 2) {
+    return null
+  }
+  if (/^(mr|mrs|ms|dr|prof|sir)$/.test(words[0]!)) return null
+  if (/^(jr|sr|ii|iii|iv|phd|md|pe)$/.test(words.at(-1)!)) return null
+  if (words.slice(1, -1).some((w) => /^(de|da|del|dos|du|di|van|von|la|le|al|bin|ben)$/.test(w))) {
+    return null
+  }
+  return [parts[0], parts.at(-1)].join(' ')
+}
 
 /**
  * Word boundaries for a name. A hyphen after it counts as part of the word:
@@ -58,8 +77,8 @@ const AFTER = '(?![a-z0-9]|-[a-z])'
  *
  * `exact` is the full name as saved, on word boundaries. `variant` is the same
  * first and last name written another way: with a middle name or initial
- * between them, or as "Last, First". A longer word that merely starts with the
- * surname ("Averyson") is neither.
+ * between them, or as "Last, First". A missing middle name is weaker and
+ * requires independent support and review. Never accept a conflicting initial.
  *
  * A single-word name can only match exactly: with one word there is no second
  * one to confirm it is a name rather than an ordinary word.
@@ -76,12 +95,33 @@ export function matchName(fullName: string, text: string | null | undefined): Na
 
   const first = escapeRegExp(words[0]!)
   const last = escapeRegExp(words[words.length - 1]!)
-  // First, then up to two middle names or initials, then last.
-  const withMiddle = new RegExp(`${BEFORE}${first}\\s+(?:[a-z]{1,15}\\.?\\s+){1,2}${last}${AFTER}`)
+  // A known middle name can be abbreviated, but a different name at the
+  // same company is still a different person.
+  const middle = words.slice(1, -1)
+  if (middle.length > 2) return null
+  const between = middle.length
+    ? middle
+        .map((word) => {
+          const initial = escapeRegExp(word[0]!)
+          const expanded = word.length === 1 ? initial + '[a-z]{0,20}' : escapeRegExp(word)
+          return '(?:' + expanded + '|' + initial + ')\\.?\\s+'
+        })
+        .join('')
+    : '(?:[a-z]{1,20}\\.?\\s+){1,2}'
+  const withMiddle = new RegExp(BEFORE + first + '\\s+' + between + last + AFTER)
   // "Avery, Jordan" — the comma is required. "Avery Jordan" is a different
   // name as often as it is a reversed one.
   const reversed = new RegExp(`${BEFORE}${last}\\s*,\\s*${first}${AFTER}`)
-  if (withMiddle.test(haystack) || reversed.test(haystack)) return 'variant'
+  if (withMiddle.test(haystack)) return 'variant'
+  if (reversed.test(haystack)) {
+    return middle.some((word) => word.length > 1) ? 'shortened' : 'variant'
+  }
+  if (
+    shortenedName(fullName) &&
+    new RegExp(BEFORE + first + '\\s+' + last + AFTER).test(haystack)
+  ) {
+    return 'shortened'
+  }
   return null
 }
 

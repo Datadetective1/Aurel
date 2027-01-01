@@ -86,12 +86,15 @@ function titleFromFileName(fileName: string): string {
   )
 }
 
-export async function extractDocument(file: {
-  name: string
-  type: string
-  size: number
-  arrayBuffer: () => Promise<ArrayBuffer>
-}): Promise<DocumentExtraction> {
+export async function extractDocument(
+  file: {
+    name: string
+    type: string
+    size: number
+    arrayBuffer: () => Promise<ArrayBuffer>
+  },
+  options: { enforcePdfPageLimit?: boolean } = {},
+): Promise<DocumentExtraction> {
   if (file.size > MAX_DOCUMENT_BYTES) {
     return {
       ok: false,
@@ -121,21 +124,32 @@ export async function extractDocument(file: {
     if (kind === 'pdf') {
       const { extractText, getDocumentProxy } = await import('unpdf')
       const pdf = await getDocumentProxy(new Uint8Array(buffer))
-      const { text, totalPages } = await extractText(pdf, { mergePages: true })
-      const merged = Array.isArray(text) ? text.join('\n') : text
-
-      // A PDF of scanned images extracts as nothing. Saying "no readable text"
-      // is more useful than saving an empty source.
-      if (merged.trim().length < 20) {
-        return {
-          ok: false,
-          reason: 'empty',
-          message:
-            'That PDF has no readable text. It is probably a scan or images. Paste the text instead.',
+      try {
+        if (options.enforcePdfPageLimit && pdf.numPages > MAX_PDF_PAGES) {
+          return {
+            ok: false,
+            reason: 'too_large',
+            message: `That PDF exceeds the ${MAX_PDF_PAGES}-page limit for web sources.`,
+          }
         }
-      }
+        const { text, totalPages } = await extractText(pdf, { mergePages: true })
+        const merged = Array.isArray(text) ? text.join('\n') : text
 
-      return finalise(kind, merged, titleFromFileName(file.name), totalPages ?? null)
+        // A PDF of scanned images extracts as nothing. Saying "no readable text"
+        // is more useful than saving an empty source.
+        if (merged.trim().length < 20) {
+          return {
+            ok: false,
+            reason: 'empty',
+            message:
+              'That PDF has no readable text. It is probably a scan or images. Paste the text instead.',
+          }
+        }
+
+        return finalise(kind, merged, titleFromFileName(file.name), totalPages ?? null)
+      } finally {
+        await pdf.loadingTask.destroy()
+      }
     }
 
     const mammoth = await import('mammoth')

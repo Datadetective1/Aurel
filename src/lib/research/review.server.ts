@@ -4,6 +4,7 @@ import type { Database } from '@/lib/supabase/types'
 import type { ResearchFact, ResearchResponse, ResearchSource } from '@/lib/mobile/contracts'
 import { readHeld } from './ingest'
 import { buildProfile } from './profile'
+import { isProfileLinkOnly } from './profile-links'
 import { researchCapability } from './providers'
 import { offersPhoto, sourceImageUrl } from './source-images'
 import {
@@ -12,6 +13,7 @@ import {
   hostOf,
   matchStrength,
   nameExcerpt,
+  profileLinkForReview,
   reviewReason,
   reviewState,
   updatedDate,
@@ -51,12 +53,18 @@ export async function loadResearchReview(
   const { data: links } = await supabase
     .from('source_person_links')
     .select(
-      'identity_match_status, identity_match_confidence, match_signals, reviewed_by_user, sources(id, source_title, source_url, source_type, publisher, published_at, retrieved_at, access_status, metadata)',
+      'identity_match_status, identity_match_confidence, match_signals, reviewed_by_user, sources(id, user_id, source_title, source_url, source_type, publisher, published_at, retrieved_at, access_status, metadata)',
     )
     .eq('user_id', userId)
     .eq('person_id', personId)
 
+  const references: (ResearchSource & { confidence: number; retrievedAt: string })[] = []
   const rows = (links ?? []).flatMap((link) => {
+    if (isProfileLinkOnly(link.match_signals)) {
+      const card = profileLinkForReview(link, userId)
+      if (card) references.push({ ...card, confidence: 0, retrievedAt: '' })
+      return []
+    }
     const src = link.sources
     if (!src?.source_url) return []
     const state = reviewState({
@@ -199,7 +207,7 @@ export async function loadResearchReview(
   // Newest first: a 2020 article is context, today's page is news.
   const dateOf = (page: { updatedAt: string | null; publishedAt: string | null }) =>
     page.updatedAt ?? page.publishedAt ?? ''
-  const unique = dropDuplicatePages(pages).sort(
+  const unique = dropDuplicatePages([...pages, ...references]).sort(
     (a, b) =>
       ORDER[a.state] - ORDER[b.state] ||
       dateOf(b).localeCompare(dateOf(a)) ||

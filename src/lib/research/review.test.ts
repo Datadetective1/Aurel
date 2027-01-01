@@ -56,6 +56,16 @@ describe('where a page stands', () => {
       expect(reviewState({ status: 'unreviewed', reviewed: false, accessStatus })).toBeNull()
     }
   })
+
+  it('even a confirmed profile bookmark cannot become a citation', () => {
+    expect(
+      countsAsPublicSource({
+        accessStatus: 'analyzed',
+        status: 'confirmed',
+        signals: { profileLinkOnly: true },
+      }),
+    ).toBe(false)
+  })
 })
 
 describe('how strong the match looked', () => {

@@ -1,6 +1,8 @@
 import { canonicalUrl } from '@/lib/sources/url'
+import type { ResearchSource } from '@/lib/mobile/contracts'
 import { explainMatch, type IdentitySubject } from './identity'
 import { foldText, matchName } from './matching'
+import { isLinkedInHost, isProfileLinkOnly, linkedInProfileUrl } from './profile-links'
 
 /**
  * REVIEWING WHAT RESEARCH FOUND
@@ -13,6 +15,76 @@ import { foldText, matchName } from './matching'
  */
 
 export type ReviewState = 'waiting' | 'kept' | 'rejected'
+
+/**
+ * Profile references stay separate from pages we read. Only expose the link
+ * to its owner, never snippets, thumbnails, or facts from the search result.
+ * The existing mobile card can open this URL and record a decision.
+ */
+export function profileLinkForReview(
+  link: {
+    identity_match_status: string | null
+    reviewed_by_user: boolean
+    match_signals: unknown
+    sources: {
+      id: string
+      user_id: string
+      source_url: string | null
+      source_type: string
+      access_status: string
+    } | null
+  },
+  userId: string,
+): ResearchSource | null {
+  const src = link.sources
+  if (
+    !isProfileLinkOnly(link.match_signals) ||
+    !src?.source_url ||
+    src.user_id !== userId ||
+    src.source_type !== 'social_public' ||
+    src.access_status !== 'limited_access'
+  )
+    return null
+  const url = linkedInProfileUrl(src.source_url)
+  if (!url) return null
+
+  let state: ReviewState
+  let why: string
+  if (link.reviewed_by_user && link.identity_match_status === 'confirmed') {
+    state = 'kept'
+    why = 'You confirmed this link. No profile details were read or imported.'
+  } else if (link.reviewed_by_user && link.identity_match_status === 'no_match') {
+    state = 'rejected'
+    why = 'You marked this profile as someone else.'
+  } else if (!link.reviewed_by_user && link.identity_match_status === 'unreviewed') {
+    state = 'waiting'
+    const origin = firedSignals(link.match_signals).userProvidedForPerson
+      ? 'You supplied this link.'
+      : 'Search suggested this link.'
+    why = `${origin} Open it on LinkedIn to check the person and employer. Confirming saves only the link.`
+  } else {
+    return null
+  }
+
+  return {
+    id: src.id,
+    title: state === 'waiting' ? 'Possible LinkedIn profile' : 'LinkedIn profile',
+    url,
+    host: hostOf(url),
+    publisher: null,
+    publishedAt: null,
+    updatedAt: null,
+    state,
+    match: state === 'waiting' ? 'possible' : null,
+    why,
+    nameExcerpt: null,
+    reviewed: link.reviewed_by_user,
+    facts: [],
+    proposals: 0,
+    image: false,
+    offerPhoto: false,
+  }
+}
 
 /** At or above this, the identity check would have linked the page by itself. */
 export const STRONG_MATCH = 0.55
@@ -56,6 +128,7 @@ export function countsAsPublicSource(link: {
   return (
     link.accessStatus === 'analyzed' &&
     (link.status === 'confirmed' || link.status === 'probable') &&
+    !isProfileLinkOnly(link.signals) &&
     !isHeld(link.signals)
   )
 }
@@ -291,7 +364,8 @@ function documentKeys(page: { url: string | null; title: string; host: string | 
   const keys: string[] = []
   if (page.url) keys.push(`url:${canonicalUrl(page.url) ?? page.url}`)
   const title = headline(page.title)
-  if (page.host && title) keys.push(`title:${page.host}:${title}`)
+  // A shared label such as "LinkedIn profile" identifies no particular page.
+  if (page.host && title && !isLinkedInHost(page.host)) keys.push(`title:${page.host}:${title}`)
   return keys
 }
 

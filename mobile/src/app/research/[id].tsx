@@ -237,10 +237,10 @@ export default function Research() {
         <T variant="small">
           {review.canDiscover
             ? `Atturel searches public professional sources (company pages, talks, interviews, articles) for ${person.fullName}, using the name, company, role and email domain on record.`
-            : (review.hint ?? `Atturel reads the profile link on record for ${first}.`)}
+            : (review.hint ?? `Atturel checks the link on record for ${first}.`)}
         </T>
         <T variant="small" tone="secondary" style={{ marginTop: 8 }}>
-          {`Each page waits here. Nothing is added to ${first}'s record until you say a page is them.`}
+          {`Nothing is added to ${first}'s record until you say a page is them. LinkedIn profiles are saved as links only.`}
         </T>
         {review.lastResearchedAt ? (
           <T variant="meta" tone="muted" style={{ marginTop: 8 }}>
@@ -253,13 +253,13 @@ export default function Research() {
             icon="search"
             busy={running}
             disabled={!canRun || busy !== null}
-            accessibilityHint="Searches public sources now. Uses one research from your plan."
+            accessibilityHint="Searches public sources now. Only searches with new readable matches count toward your plan."
             onPress={() => void run()}
           />
         </View>
         <T variant="meta" tone="muted" style={{ marginTop: 8 }}>
           {canRun
-            ? 'Each search uses one research from your plan this month.'
+            ? 'A search counts toward your monthly plan only if it finds a new readable match. LinkedIn links alone are free.'
             : `Add a profile link for ${first} in Edit details first.`}
         </T>
       </Card>
@@ -304,7 +304,7 @@ export default function Research() {
           ) : null}
           {!outcome.ok ? (
             <T variant="meta" tone="muted" style={{ marginTop: 8 }}>
-              {`Plenty of people have little online. Notes you add about ${first} are used in every brief.`}
+              {`You can also add what you know about ${first} in Edit details.`}
             </T>
           ) : null}
         </Card>
@@ -424,7 +424,7 @@ export default function Research() {
 
       {review.notUsed > 0 ? (
         <T variant="meta" tone="muted" style={{ marginTop: 20 }}>
-          {`${review.notUsed} other ${review.notUsed === 1 ? 'page was' : 'pages were'} checked and not used: about someone else, or unreadable.`}
+          {`${review.notUsed} other ${review.notUsed === 1 ? 'page was' : 'pages were'} unavailable or lacked enough evidence for a match.`}
         </T>
       ) : null}
     </Screen>

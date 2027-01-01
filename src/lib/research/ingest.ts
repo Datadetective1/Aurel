@@ -13,6 +13,7 @@ import {
 } from '@/lib/ai/prompts/source-extraction'
 import { logger } from '@/lib/logger'
 import { recordUsage } from '@/lib/billing/entitlements'
+import { isLinkedInHost } from './profile-links'
 import { brand } from '@/lib/brand'
 
 type Client = SupabaseClient<Database>
@@ -42,6 +43,8 @@ export interface IngestOptions {
   personId?: string | null
   /** Bypass the cache and re-fetch even if this URL is already stored. */
   refresh?: boolean
+  /** Automatic research accounts for the run once, after finding usable material. */
+  researchRun?: boolean
   /** True when the user pasted this URL themselves — a strong identity signal. */
   userSupplied?: boolean
   /**
@@ -99,6 +102,8 @@ export interface IngestResult {
   message: string | null
   /** Read and held for the user's review: nothing from it is in the record yet. */
   held?: boolean
+  /** A prior pending decision returned unchanged, never new work. */
+  alreadyHeld?: boolean
 }
 
 /**
@@ -265,6 +270,9 @@ export async function ingestUrl(url: string, options: IngestOptions): Promise<In
   if (!parsed) {
     return emptyResult('unsupported', 'That does not look like a valid web address.')
   }
+  if (isLinkedInHost(parsed.hostname)) {
+    return emptyResult('unsupported', 'LinkedIn profiles can be saved as links for review only.')
+  }
   const normalisedUrl = parsed.toString()
   const { sourceType } = classifyUrl(normalisedUrl)
 
@@ -282,7 +290,7 @@ export async function ingestUrl(url: string, options: IngestOptions): Promise<In
     // Held for review: read from what is stored, never linked as confirmed
     // just because the page is already on file. The source's own status is
     // left alone -- it may stand behind someone else.
-    if (personId && options.holdForReview && existing.extracted_text) {
+    if (personId && (options.holdForReview || options.researchRun) && existing.extracted_text) {
       const person = await loadSubject(supabase, personId)
       if (person) {
         return holdForReview(supabase, {
@@ -332,7 +340,7 @@ export async function ingestUrl(url: string, options: IngestOptions): Promise<In
   }
 
   // --- fetch -----------------------------------------------------------------
-  const fetched = await safeFetch(normalisedUrl)
+  const fetched = await safeFetch(normalisedUrl, { allowHost: (host) => !isLinkedInHost(host) })
 
   if (!fetched.ok) {
     // The whole failure, not just the reason: 401 and 403 need distinguishing
@@ -347,6 +355,7 @@ export async function ingestUrl(url: string, options: IngestOptions): Promise<In
       accessStatus: status,
       processingStatus: 'failed',
       failureReason: fetched.reason,
+      metadata: { httpStatus: fetched.status ?? null },
     })
     return { ...emptyResult(status, message), sourceId }
   }
@@ -432,7 +441,8 @@ export async function ingestUrl(url: string, options: IngestOptions): Promise<In
     return emptyResult('error', 'That source could not be saved.')
   }
 
-  await recordUsage({ meter: 'source_ingest', subjectKind: 'source', subjectId: sourceId })
+  if (!options.researchRun)
+    await recordUsage({ meter: 'source_ingest', subjectKind: 'source', subjectId: sourceId })
 
   if (!personId) {
     return {
@@ -895,6 +905,7 @@ async function holdForReview(
       observationsProposed: 0,
       usage: null,
       message: null,
+      alreadyHeld: priorHeld !== null,
       held: !prior.reviewed_by_user && !inRecord && priorHeld !== null,
     }
   }
@@ -948,7 +959,7 @@ async function holdForReview(
     message: explanation,
   })
 
-  if (assessment.status === 'no_match') {
+  if (assessment.status === 'no_match' || assessment.status === 'conflicting') {
     await link('no_match', assessment.signals)
     await markUncertain()
     return notThem(assessment.explanation)
@@ -992,7 +1003,8 @@ async function holdForReview(
     observations: generation.output.communicationObservations,
     asOf: source.publishedAt,
   }
-  await link('unreviewed', { ...assessment.signals, held })
+  const { error: linkError } = await link('unreviewed', { ...assessment.signals, held })
+  if (linkError) return emptyResult('error', 'The page could not be saved for review.')
   await markUncertain()
 
   return {
